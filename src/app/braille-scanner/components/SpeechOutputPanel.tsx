@@ -1,5 +1,5 @@
 'use client';
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Volume2, Pause, Square, ChevronDown } from 'lucide-react';
 
 interface SpeechOutputPanelProps {
@@ -13,53 +13,115 @@ export default function SpeechOutputPanel({ text }: SpeechOutputPanelProps) {
   const [selectedVoice, setSelectedVoice] = useState('');
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const keepAliveRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  // Load voices — handles both sync (Firefox) and async (Chrome) loading
   useEffect(() => {
     const loadVoices = () => {
       const v = window.speechSynthesis.getVoices();
       if (v.length > 0) {
         setVoices(v);
-        const englishVoice = v.find(voice => voice.lang.startsWith('en'));
-        if (englishVoice) setSelectedVoice(englishVoice.name);
+        setSelectedVoice(prev => {
+          if (prev) return prev;
+          const englishVoice = v.find(voice => voice.lang.startsWith('en'));
+          return englishVoice ? englishVoice.name : v[0]?.name ?? '';
+        });
       }
     };
+
     loadVoices();
-    window.speechSynthesis.onvoiceschanged = loadVoices;
-    return () => { window.speechSynthesis.cancel(); };
+    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
+      window.speechSynthesis.cancel();
+      if (keepAliveRef.current) clearInterval(keepAliveRef.current);
+    };
   }, []);
 
-  const handleSpeak = () => {
-    if (!text) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = speed;
-    const voice = voices.find(v => v.name === selectedVoice);
-    if (voice) utterance.voice = voice;
-    utterance.onstart = () => { setIsSpeaking(true); setIsPaused(false); };
-    utterance.onend = () => { setIsSpeaking(false); setIsPaused(false); };
-    utterance.onerror = () => { setIsSpeaking(false); setIsPaused(false); };
-    utteranceRef.current = utterance;
-    // Backend integration point: fallback to POST /api/tts for server-side TTS if Web Speech API unavailable
-    window.speechSynthesis.speak(utterance);
-  };
+  // Chrome bug workaround: speechSynthesis pauses after ~15s without interaction.
+  // Pause + resume every 10s to keep it alive.
+  const startKeepAlive = useCallback(() => {
+    if (keepAliveRef.current) clearInterval(keepAliveRef.current);
+    keepAliveRef.current = setInterval(() => {
+      if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+        window.speechSynthesis.pause();
+        window.speechSynthesis.resume();
+      }
+    }, 10000);
+  }, []);
 
-  const handlePause = () => {
+  const stopKeepAlive = useCallback(() => {
+    if (keepAliveRef.current) {
+      clearInterval(keepAliveRef.current);
+      keepAliveRef.current = null;
+    }
+  }, []);
+
+  const handleSpeak = useCallback(() => {
+    if (!text?.trim()) return;
+
+    // Cancel any ongoing speech first
+    window.speechSynthesis.cancel();
+    stopKeepAlive();
+
+    // Small delay to let cancel() settle (required in some browsers)
+    setTimeout(() => {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = speed;
+
+      // Re-fetch voices at speak time to ensure they're available
+      const currentVoices = window.speechSynthesis.getVoices();
+      const voice = currentVoices.find(v => v.name === selectedVoice);
+      if (voice) utterance.voice = voice;
+
+      utterance.onstart = () => {
+        setIsSpeaking(true);
+        setIsPaused(false);
+        startKeepAlive();
+      };
+      utterance.onend = () => {
+        setIsSpeaking(false);
+        setIsPaused(false);
+        stopKeepAlive();
+      };
+      utterance.onerror = (e) => {
+        // 'interrupted' is expected when cancel() is called — not a real error
+        if (e.error !== 'interrupted' && e.error !== 'canceled') {
+          setIsSpeaking(false);
+          setIsPaused(false);
+        }
+        stopKeepAlive();
+      };
+      utterance.onpause = () => setIsPaused(true);
+      utterance.onresume = () => setIsPaused(false);
+
+      utteranceRef.current = utterance;
+      window.speechSynthesis.speak(utterance);
+    }, 100);
+  }, [text, speed, selectedVoice, startKeepAlive, stopKeepAlive]);
+
+  const handlePause = useCallback(() => {
     if (isSpeaking && !isPaused) {
       window.speechSynthesis.pause();
       setIsPaused(true);
+      stopKeepAlive();
     } else if (isPaused) {
       window.speechSynthesis.resume();
       setIsPaused(false);
+      startKeepAlive();
     }
-  };
+  }, [isSpeaking, isPaused, startKeepAlive, stopKeepAlive]);
 
-  const handleStop = () => {
+  const handleStop = useCallback(() => {
     window.speechSynthesis.cancel();
     setIsSpeaking(false);
     setIsPaused(false);
-  };
+    stopKeepAlive();
+  }, [stopKeepAlive]);
 
   const englishVoices = voices.filter(v => v.lang.startsWith('en'));
+  const displayVoices = englishVoices.length > 0 ? englishVoices : voices;
 
   return (
     <div className="app-card">
@@ -89,10 +151,10 @@ export default function SpeechOutputPanel({ text }: SpeechOutputPanelProps) {
             className="w-full bg-secondary border border-border rounded-lg px-3 py-2 text-sm text-foreground appearance-none focus:outline-none focus:ring-2 focus:ring-ring pr-8"
             aria-label="Select speech voice"
           >
-            {englishVoices.length === 0 && (
+            {displayVoices.length === 0 && (
               <option value="">Default Voice</option>
             )}
-            {englishVoices.map(voice => (
+            {displayVoices.map(voice => (
               <option key={`voice-${voice.name}`} value={voice.name}>
                 {voice.name} ({voice.lang})
               </option>
@@ -135,12 +197,12 @@ export default function SpeechOutputPanel({ text }: SpeechOutputPanelProps) {
       <div className="flex gap-2">
         <button
           onClick={handleSpeak}
-          disabled={!text || isSpeaking}
+          disabled={!text?.trim()}
           className="btn-primary flex-1 disabled:opacity-50 disabled:cursor-not-allowed text-sm py-2.5"
-          aria-label="Speak translated text"
+          aria-label={isSpeaking ? 'Restart speech' : 'Speak translated text'}
         >
           <Volume2 size={16} aria-hidden="true" />
-          {isSpeaking ? 'Speaking...' : 'Speak'}
+          {isSpeaking ? 'Restart' : 'Speak'}
         </button>
         <button
           onClick={handlePause}
@@ -161,6 +223,12 @@ export default function SpeechOutputPanel({ text }: SpeechOutputPanelProps) {
           <Square size={16} aria-hidden="true" />
         </button>
       </div>
+
+      {!text?.trim() && (
+        <p className="text-xs text-muted-foreground mt-3 text-center">
+          Scan a Braille image to generate text for speech
+        </p>
+      )}
     </div>
   );
 }
